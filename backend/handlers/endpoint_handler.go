@@ -1,93 +1,84 @@
 package handlers
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"log"
 	"net/http"
+	"net/mail"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"pulsecheck/backend/auth"
 	"pulsecheck/backend/models"
 	"pulsecheck/backend/services"
 	"pulsecheck/backend/storage"
 )
 
-// EndpointHandler handles REST API requests for endpoint monitoring.
 type EndpointHandler struct {
-	store   *storage.MemoryStore
+	store   *storage.SQLiteStore
 	checker *services.HealthChecker
+	notify  func(context.Context, models.Endpoint, models.CheckResult)
 }
 
-// NewEndpointHandler creates a new EndpointHandler.
-func NewEndpointHandler(store *storage.MemoryStore, checker *services.HealthChecker) *EndpointHandler {
-	return &EndpointHandler{
-		store:   store,
-		checker: checker,
-	}
+func NewEndpointHandler(store *storage.SQLiteStore, checker *services.HealthChecker, notify func(context.Context, models.Endpoint, models.CheckResult)) *EndpointHandler {
+	return &EndpointHandler{store: store, checker: checker, notify: notify}
 }
 
-// HealthCheck handles GET /api/health.
 func (h *EndpointHandler) HealthCheck(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{
-		"status":    "ok",
-		"service":   "pulsecheck-backend",
-		"timestamp": time.Now().UTC().Format(time.RFC3339),
-	})
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "pulsecheck-backend", "timestamp": time.Now().UTC().Format(time.RFC3339)})
 }
 
-// ListEndpoints handles GET /api/endpoints.
 func (h *EndpointHandler) ListEndpoints(c *gin.Context) {
-	endpoints := h.store.GetAll()
+	endpoints, err := h.store.ListEndpoints(userID(c))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve endpoints"})
+		return
+	}
 	c.JSON(http.StatusOK, endpoints)
 }
 
-// CreateEndpoint handles POST /api/endpoints.
 func (h *EndpointHandler) CreateEndpoint(c *gin.Context) {
-	var req models.CreateEndpointRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	var request models.CreateEndpointRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON request body"})
 		return
 	}
-
-	name := strings.TrimSpace(req.Name)
-	targetURL := strings.TrimSpace(req.URL)
-
-	if name == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "API name is required"})
+	name, targetURL := strings.TrimSpace(request.Name), strings.TrimSpace(request.URL)
+	if len(name) == 0 || len(name) > 100 || strings.ContainsAny(name, "\r\n\x00") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "API name must be 1 to 100 characters without line breaks"})
 		return
 	}
-	if len(name) > 100 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "API name must be 100 characters or fewer"})
+	if len(targetURL) == 0 || len(targetURL) > 2048 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "API URL is required and must be 2048 characters or fewer"})
 		return
 	}
-	if targetURL == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "API URL is required"})
-		return
-	}
-
 	if err := services.ValidateTargetURL(c.Request.Context(), targetURL); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-
+	configuration, err := validateEndpointConfiguration(request.IntervalSeconds, request.TimeoutSeconds, request.Retries, request.AlertWebhook, request.AlertEmail, c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	id, err := generateID()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate endpoint ID"})
 		return
 	}
-
 	ep := models.Endpoint{
-		ID:     id,
-		Name:   name,
-		URL:    targetURL,
-		Status: models.StatusDOWN,
+		ID: id, UserID: userID(c), Name: name, URL: targetURL, Status: models.StatusDOWN,
+		IntervalSeconds: configuration.IntervalSeconds, TimeoutSeconds: configuration.TimeoutSeconds,
+		Retries: configuration.Retries, AlertWebhook: configuration.AlertWebhook, AlertEmail: configuration.AlertEmail,
 	}
-
-	if err := h.store.Add(ep); err != nil {
+	if err := h.store.AddEndpoint(ep); err != nil {
 		if errors.Is(err, storage.ErrDuplicateURL) {
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 			return
@@ -95,108 +86,238 @@ func (h *EndpointHandler) CreateEndpoint(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save endpoint"})
 		return
 	}
-
-	// Perform immediate initial health check.
-	result := h.checker.Check(c.Request.Context(), ep.URL)
-	ep.Status = result.Status
-	ep.StatusCode = result.StatusCode
-	ep.ResponseTime = result.ResponseTime
-	lastChecked := result.LastChecked
-	ep.LastChecked = &lastChecked
-	ep.Error = result.Error
-
-	_ = h.store.Update(ep)
-
-	c.JSON(http.StatusCreated, ep)
-}
-
-// CheckEndpoint handles POST /api/endpoints/:id/check.
-func (h *EndpointHandler) CheckEndpoint(c *gin.Context) {
-	id := strings.TrimSpace(c.Param("id"))
-	ep, err := h.store.GetByID(id)
+	checked, err := h.checkEndpoint(c.Request.Context(), ep)
 	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Endpoint not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve endpoint"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Endpoint was saved but its initial health check could not be recorded"})
 		return
 	}
-
-	result := h.checker.Check(c.Request.Context(), ep.URL)
-	ep.Status = result.Status
-	ep.StatusCode = result.StatusCode
-	ep.ResponseTime = result.ResponseTime
-	lastChecked := result.LastChecked
-	ep.LastChecked = &lastChecked
-	ep.Error = result.Error
-
-	if err := h.store.Update(ep); err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Endpoint was deleted during check"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update endpoint status"})
-		return
-	}
-
-	c.JSON(http.StatusOK, ep)
+	c.JSON(http.StatusCreated, checked)
 }
 
-// CheckAllEndpoints handles POST /api/endpoints/check-all.
+func (h *EndpointHandler) UpdateEndpoint(c *gin.Context) {
+	var request models.UpdateEndpointRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON request body"})
+		return
+	}
+	name := strings.TrimSpace(request.Name)
+	if name == "" || len(name) > 100 || strings.ContainsAny(name, "\r\n\x00") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "API name must be 1 to 100 characters without line breaks"})
+		return
+	}
+	configuration, err := validateEndpointConfiguration(request.IntervalSeconds, request.TimeoutSeconds, request.Retries, request.AlertWebhook, request.AlertEmail, c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	id := strings.TrimSpace(c.Param("id"))
+	ep, err := h.store.GetEndpoint(userID(c), id)
+	if err != nil {
+		writeEndpointError(c, err, "Failed to retrieve endpoint")
+		return
+	}
+	ep.Name = name
+	ep.IntervalSeconds = configuration.IntervalSeconds
+	ep.TimeoutSeconds = configuration.TimeoutSeconds
+	ep.Retries = configuration.Retries
+	ep.AlertWebhook = configuration.AlertWebhook
+	ep.AlertEmail = configuration.AlertEmail
+	if err := h.store.UpdateEndpoint(userID(c), ep); err != nil {
+		writeEndpointError(c, err, "Failed to update endpoint")
+		return
+	}
+	updated, err := h.store.GetEndpoint(userID(c), id)
+	if err != nil {
+		writeEndpointError(c, err, "Failed to retrieve updated endpoint")
+		return
+	}
+	c.JSON(http.StatusOK, updated)
+}
+
+func (h *EndpointHandler) CheckEndpoint(c *gin.Context) {
+	ep, err := h.store.GetEndpoint(userID(c), strings.TrimSpace(c.Param("id")))
+	if err != nil {
+		writeEndpointError(c, err, "Failed to retrieve endpoint")
+		return
+	}
+	updated, err := h.checkEndpoint(c.Request.Context(), ep)
+	if err != nil {
+		writeEndpointError(c, err, "Failed to record health check")
+		return
+	}
+	c.JSON(http.StatusOK, updated)
+}
+
 func (h *EndpointHandler) CheckAllEndpoints(c *gin.Context) {
-	endpoints := h.store.GetAll()
-	if len(endpoints) == 0 {
-		c.JSON(http.StatusOK, []models.Endpoint{})
+	endpoints, err := h.store.ListEndpoints(userID(c))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve endpoints"})
 		return
 	}
-
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 10) // Bound concurrent outbound checks
-
-	for _, ep := range endpoints {
+	sem := make(chan struct{}, 10)
+	errs := make(chan error, len(endpoints))
+	ctx := c.Request.Context()
+	for _, endpoint := range endpoints {
 		wg.Add(1)
-		go func(endpoint models.Endpoint) {
+		go func(ep models.Endpoint) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			result := h.checker.Check(c.Request.Context(), endpoint.URL)
-			endpoint.Status = result.Status
-			endpoint.StatusCode = result.StatusCode
-			endpoint.ResponseTime = result.ResponseTime
-			lastChecked := result.LastChecked
-			endpoint.LastChecked = &lastChecked
-			endpoint.Error = result.Error
-
-			_ = h.store.Update(endpoint)
-		}(ep)
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				errs <- ctx.Err()
+				return
+			}
+			if _, err := h.checkEndpoint(ctx, ep); err != nil {
+				errs <- err
+			}
+		}(endpoint)
 	}
-
 	wg.Wait()
-	c.JSON(http.StatusOK, h.store.GetAll())
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "One or more health checks could not be recorded"})
+			return
+		}
+	}
+	updated, err := h.store.ListEndpoints(userID(c))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve updated endpoints"})
+		return
+	}
+	c.JSON(http.StatusOK, updated)
 }
 
-// DeleteEndpoint handles DELETE /api/endpoints/:id.
+func (h *EndpointHandler) EndpointHistory(c *gin.Context) {
+	limit := 50
+	if raw := c.Query("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > 100 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "History limit must be between 1 and 100"})
+			return
+		}
+		limit = parsed
+	}
+	history, err := h.store.GetHistory(userID(c), strings.TrimSpace(c.Param("id")), limit)
+	if err != nil {
+		writeEndpointError(c, err, "Failed to retrieve endpoint history")
+		return
+	}
+	c.JSON(http.StatusOK, history)
+}
+
 func (h *EndpointHandler) DeleteEndpoint(c *gin.Context) {
 	id := strings.TrimSpace(c.Param("id"))
-	if err := h.store.Delete(id); err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Endpoint not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to delete endpoint"})
+	if err := h.store.DeleteEndpoint(userID(c), id); err != nil {
+		writeEndpointError(c, err, "Failed to delete endpoint")
 		return
 	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"message": "Endpoint deleted successfully",
-		"id":      id,
-	})
+	c.JSON(http.StatusOK, gin.H{"message": "Endpoint deleted successfully", "id": id})
 }
 
+func (h *EndpointHandler) checkEndpoint(ctx context.Context, ep models.Endpoint) (models.Endpoint, error) {
+	result := h.checker.CheckWithOptions(ctx, ep.URL, ep.TimeoutSeconds, ep.Retries)
+	if err := ctx.Err(); err != nil {
+		return models.Endpoint{}, err
+	}
+	updated, err := h.store.RecordCheck(ep.UserID, ep.ID, result)
+	if err != nil {
+		return models.Endpoint{}, err
+	}
+	if ep.LastChecked != nil && ep.Status != result.Status && h.notify != nil {
+		h.notify(ctx, ep, result)
+	}
+	return updated, nil
+}
+
+// CheckScheduled runs checks whose configured cadence has elapsed.
+func (h *EndpointHandler) CheckScheduled(ctx context.Context) {
+	endpoints, err := h.store.ListScheduledEndpoints()
+	if err != nil {
+		log.Printf("PulseCheck scheduler could not list endpoints: %v", err)
+		return
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 10)
+	for _, endpoint := range endpoints {
+		if endpoint.LastChecked != nil {
+			lastChecked, parseErr := time.Parse(time.RFC3339Nano, *endpoint.LastChecked)
+			if parseErr == nil && time.Since(lastChecked) < time.Duration(endpoint.IntervalSeconds)*time.Second {
+				continue
+			}
+		}
+		wg.Add(1)
+		go func(ep models.Endpoint) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			if _, err := h.checkEndpoint(ctx, ep); err != nil && !errors.Is(err, storage.ErrNotFound) {
+				log.Printf("PulseCheck scheduled check failed for endpoint %s: %v", ep.ID, err)
+			}
+		}(endpoint)
+	}
+	wg.Wait()
+}
+
+func validateEndpointConfiguration(interval, timeout, retries int, webhook, email string, ctx context.Context) (models.CreateEndpointRequest, error) {
+	if interval == 0 {
+		interval = 60
+	}
+	if timeout == 0 {
+		timeout = 5
+	}
+	if interval < 15 || interval > 86400 {
+		return models.CreateEndpointRequest{}, errors.New("monitoring interval must be between 15 and 86400 seconds")
+	}
+	if timeout < 1 || timeout > 60 {
+		return models.CreateEndpointRequest{}, errors.New("request timeout must be between 1 and 60 seconds")
+	}
+	if retries < 0 || retries > 5 {
+		return models.CreateEndpointRequest{}, errors.New("retries must be between 0 and 5")
+	}
+	webhook = strings.TrimSpace(webhook)
+	if len(webhook) > 2048 {
+		return models.CreateEndpointRequest{}, errors.New("alert webhook URL must be 2048 characters or fewer")
+	}
+	if webhook != "" {
+		if err := services.ValidateTargetURL(ctx, webhook); err != nil {
+			return models.CreateEndpointRequest{}, errors.New("alert webhook must be a valid public HTTP or HTTPS URL")
+		}
+	}
+	email = strings.TrimSpace(email)
+	if len(email) > 254 {
+		return models.CreateEndpointRequest{}, errors.New("alert email must be 254 characters or fewer")
+	}
+	if email != "" {
+		address, err := mail.ParseAddress(email)
+		if err != nil || address.Address != email {
+			return models.CreateEndpointRequest{}, errors.New("alert email must be a valid email address")
+		}
+	}
+	return models.CreateEndpointRequest{
+		IntervalSeconds: interval, TimeoutSeconds: timeout, Retries: retries,
+		AlertWebhook: webhook, AlertEmail: email,
+	}, nil
+}
+
+func writeEndpointError(c *gin.Context, err error, fallback string) {
+	if errors.Is(err, storage.ErrNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Endpoint not found"})
+		return
+	}
+	c.JSON(http.StatusInternalServerError, gin.H{"error": fallback})
+}
+
+func userID(c *gin.Context) string { return c.GetString(auth.UserIDKey) }
+
 func generateID() (string, error) {
-	b := make([]byte, 8)
+	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}

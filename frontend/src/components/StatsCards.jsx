@@ -4,6 +4,14 @@ export default function StatsCards({ endpoints }) {
   const total = endpoints.length;
   const upCount = endpoints.filter((ep) => ep.status === "UP").length;
   const downCount = endpoints.filter((ep) => ep.status === "DOWN").length;
+  const uptimeEndpoints = endpoints.filter(
+    (ep) => Array.isArray(ep.history) && ep.history.length > 0
+  );
+  const averageUptime =
+    uptimeEndpoints.length > 0
+      ? uptimeEndpoints.reduce((sum, ep) => sum + (ep.uptime || 0), 0) /
+        uptimeEndpoints.length
+      : null;
 
   const timedEndpoints = endpoints.filter(
     (ep) => typeof ep.responseTime === "number" && ep.responseTime >= 0
@@ -29,7 +37,11 @@ export default function StatsCards({ endpoints }) {
       label: "APIs UP",
       value: upCount,
       subtext:
-        total > 0 ? `${Math.round((upCount / total) * 100)}% operational` : "No endpoints",
+        total > 0
+          ? `${Math.round((upCount / total) * 100)}% operational${
+              averageUptime !== null ? ` · ${averageUptime.toFixed(1)}% avg uptime (24h)` : ""
+            }`
+          : "No endpoints",
       icon: CheckCircle2,
       iconBg: "bg-emerald-500/15 text-emerald-400 border-emerald-500/20",
       valueClass: "text-emerald-400",

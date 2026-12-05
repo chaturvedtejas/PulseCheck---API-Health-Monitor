@@ -15,7 +15,10 @@ import (
 	"pulsecheck/backend/models"
 )
 
-const checkTimeout = 5 * time.Second
+const (
+	defaultCheckTimeout = 5 * time.Second
+	maxCheckTimeout     = 60 * time.Second
+)
 
 var (
 	// ErrInvalidURL indicates a malformed or unsupported URL.
@@ -36,6 +39,7 @@ var privateCIDRs = func() []*net.IPNet {
 		"203.0.113.0/24",     // TEST-NET-3
 		"240.0.0.0/4",        // Reserved for future use
 		"255.255.255.255/32", // Limited broadcast
+		"168.63.129.16/32",   // Azure platform virtual IP
 		"100::/64",           // Discard-Only
 		"2001:db8::/32",      // Documentation
 	}
@@ -49,24 +53,19 @@ var privateCIDRs = func() []*net.IPNet {
 	return nets
 }()
 
-// CheckResult holds the outcome of a single HTTP health check.
-type CheckResult struct {
-	Status       string
-	StatusCode   *int
-	ResponseTime *int64
-	LastChecked  string
-	Error        string
-}
+// CheckResult is retained as an alias for callers of the health checker.
+type CheckResult = models.CheckResult
 
 // HealthChecker performs SSRF-safe HTTP GET health checks.
 type HealthChecker struct {
-	client *http.Client
+	client         *http.Client
+	validateTarget func(context.Context, string) error
 }
 
-// NewHealthChecker builds an HTTP client with a 5-second timeout and SSRF dial/redirect protection.
+// NewHealthChecker builds a client with SSRF dial and redirect protection.
 func NewHealthChecker() *HealthChecker {
 	dialer := &net.Dialer{
-		Timeout:   checkTimeout,
+		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 		Control: func(network, address string, c syscall.RawConn) error {
 			host, _, err := net.SplitHostPort(address)
@@ -86,13 +85,13 @@ func NewHealthChecker() *HealthChecker {
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          50,
 		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:   checkTimeout,
-		ResponseHeaderTimeout: checkTimeout,
+		TLSHandshakeTimeout:   maxCheckTimeout,
+		ResponseHeaderTimeout: maxCheckTimeout,
 		Proxy:                 nil, // Never route through an internal proxy
 	}
 
 	client := &http.Client{
-		Timeout:   checkTimeout,
+		Timeout:   maxCheckTimeout,
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
@@ -105,7 +104,7 @@ func NewHealthChecker() *HealthChecker {
 		},
 	}
 
-	return &HealthChecker{client: client}
+	return &HealthChecker{client: client, validateTarget: ValidateTargetURL}
 }
 
 // isUnsafeIP returns true for loopback, private, link-local, multicast, unspecified, or reserved IPs.
@@ -194,11 +193,12 @@ func ValidateTargetURL(ctx context.Context, rawURL string) error {
 	defer cancel()
 
 	ips, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
-	if err == nil {
-		for _, addr := range ips {
-			if isUnsafeIP(addr.IP) {
-				return ErrUnsafeTarget
-			}
+	if err != nil || len(ips) == 0 {
+		return fmt.Errorf("target hostname could not be resolved")
+	}
+	for _, addr := range ips {
+		if isUnsafeIP(addr.IP) {
+			return ErrUnsafeTarget
 		}
 	}
 
@@ -207,9 +207,29 @@ func ValidateTargetURL(ctx context.Context, rawURL string) error {
 
 // Check executes a context-aware HTTP GET request against the target URL and returns its health status.
 func (hc *HealthChecker) Check(ctx context.Context, targetURL string) CheckResult {
-	checkedAt := time.Now().UTC().Format(time.RFC3339)
+	return hc.CheckWithOptions(ctx, targetURL, int(defaultCheckTimeout.Seconds()), 0)
+}
 
-	if err := ValidateTargetURL(ctx, targetURL); err != nil {
+// CheckWithOptions performs bounded retries using the endpoint's timeout configuration.
+func (hc *HealthChecker) CheckWithOptions(ctx context.Context, targetURL string, timeoutSeconds, retries int) CheckResult {
+	checkedAt := time.Now().UTC().Format(time.RFC3339)
+	if timeoutSeconds < 1 || timeoutSeconds > int(maxCheckTimeout.Seconds()) {
+		timeoutSeconds = int(defaultCheckTimeout.Seconds())
+	}
+	if retries < 0 {
+		retries = 0
+	}
+	if retries > 5 {
+		retries = 5
+	}
+	validate := hc.validateTarget
+	if validate == nil {
+		validate = ValidateTargetURL
+	}
+	validationCtx, cancelValidation := context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
+	err := validate(validationCtx, targetURL)
+	cancelValidation()
+	if err != nil {
 		return CheckResult{
 			Status:       models.StatusDOWN,
 			StatusCode:   nil,
@@ -219,18 +239,32 @@ func (hc *HealthChecker) Check(ctx context.Context, targetURL string) CheckResul
 		}
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, checkTimeout)
-	defer cancel()
+	var lastResult CheckResult
+	for attempt := 0; attempt <= retries; attempt++ {
+		lastResult = hc.checkOnce(ctx, targetURL, time.Duration(timeoutSeconds)*time.Second, checkedAt)
+		if lastResult.Status == models.StatusUP || ctx.Err() != nil || attempt == retries {
+			return lastResult
+		}
+		delay := time.Duration(attempt+1) * 250 * time.Millisecond
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			lastResult.Error = "Check cancelled"
+			lastResult.LastChecked = time.Now().UTC().Format(time.RFC3339)
+			return lastResult
+		case <-timer.C:
+		}
+	}
+	return lastResult
+}
 
+func (hc *HealthChecker) checkOnce(ctx context.Context, targetURL string, timeout time.Duration, checkedAt string) CheckResult {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return CheckResult{
-			Status:       models.StatusDOWN,
-			StatusCode:   nil,
-			ResponseTime: nil,
-			LastChecked:  checkedAt,
-			Error:        "Failed to build HTTP request",
-		}
+		return CheckResult{Status: models.StatusDOWN, LastChecked: checkedAt, Error: "Failed to build HTTP request"}
 	}
 	req.Header.Set("User-Agent", "PulseCheck-Monitor/1.0")
 
@@ -241,10 +275,9 @@ func (hc *HealthChecker) Check(ctx context.Context, targetURL string) CheckResul
 	if err != nil {
 		return CheckResult{
 			Status:       models.StatusDOWN,
-			StatusCode:   nil,
-			ResponseTime: nil,
+			ResponseTime: &elapsedMs,
 			LastChecked:  checkedAt,
-			Error:        simplifyError(err),
+			Error:        simplifyError(err, timeout),
 		}
 	}
 	defer resp.Body.Close()
@@ -268,12 +301,43 @@ func (hc *HealthChecker) Check(ctx context.Context, targetURL string) CheckResul
 	}
 }
 
-func simplifyError(err error) string {
+// SendWebhook sends a small status-transition notification without following redirects.
+func (hc *HealthChecker) SendWebhook(ctx context.Context, targetURL string, payload []byte) error {
+	validate := hc.validateTarget
+	if validate == nil {
+		validate = ValidateTargetURL
+	}
+	if err := validate(ctx, targetURL); err != nil {
+		return err
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, targetURL, strings.NewReader(string(payload)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "PulseCheck-Monitor/1.0")
+	client := *hc.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func simplifyError(err error, timeout time.Duration) string {
 	if errors.Is(err, ErrUnsafeTarget) {
 		return ErrUnsafeTarget.Error()
 	}
 	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "Client.Timeout") {
-		return "Request timed out after 5s"
+		return fmt.Sprintf("Request timed out after %s", timeout)
 	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
@@ -283,5 +347,5 @@ func simplifyError(err error) string {
 	if errors.As(err, &opErr) {
 		return "Connection failed: target unreachable"
 	}
-	return err.Error()
+	return "Request failed: target did not complete an HTTP response"
 }

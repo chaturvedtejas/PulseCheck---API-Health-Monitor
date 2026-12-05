@@ -1,4 +1,4 @@
-import { RefreshCw, Trash2, ExternalLink, Clock, Activity, AlertCircle } from "lucide-react";
+import { RefreshCw, Trash2, ExternalLink, Clock, Activity, AlertCircle, Settings2 } from "lucide-react";
 
 function formatTimestamp(isoString) {
   if (!isoString) return "Never";
@@ -17,9 +17,25 @@ export default function EndpointCard({
   endpoint,
   isRefreshing,
   onRefresh,
+  onEditRequest,
   onDeleteRequest,
 }) {
   const isUp = endpoint.status === "UP";
+  const history = Array.isArray(endpoint.history) ? [...endpoint.history].reverse() : [];
+  const latencySamples = history.filter(
+    (check) => typeof check.responseTime === "number" && check.responseTime >= 0
+  );
+  const latencyValues = latencySamples.map((check) => check.responseTime);
+  const minLatency = Math.min(...latencyValues);
+  const maxLatency = Math.max(...latencyValues);
+  const latencyLine = latencySamples
+    .map((check, index) => {
+      const x = latencySamples.length < 2 ? 60 : (index / (latencySamples.length - 1)) * 120;
+      const range = maxLatency - minLatency || 1;
+      const y = 28 - ((check.responseTime - minLatency) / range) * 24;
+      return `${x},${y}`;
+    })
+    .join(" ");
 
   return (
     <div className="group flex flex-col justify-between rounded-xl border border-slate-800/90 bg-[#151b28] p-5 transition-all duration-150 hover:border-slate-700/90">
@@ -63,6 +79,16 @@ export default function EndpointCard({
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
+              onClick={() => onEditRequest(endpoint)}
+              disabled={isRefreshing}
+              title="Edit monitoring and alert settings"
+              aria-label={`Edit ${endpoint.name} settings`}
+              className="rounded-lg border border-slate-800 bg-[#0f1420] p-2 text-slate-300 transition-colors hover:border-indigo-500/50 hover:text-indigo-300 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Settings2 className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
               onClick={() => onRefresh(endpoint.id)}
               disabled={isRefreshing}
               title="Refresh health check"
@@ -91,8 +117,49 @@ export default function EndpointCard({
         )}
       </div>
 
+      <div className="mt-4 rounded-lg border border-slate-800/80 bg-[#0f1420] px-3 py-2.5">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-medium uppercase tracking-wide text-slate-500">
+            Response-time trend
+          </span>
+          <span className="text-[10px] text-slate-500">Last {history.length} checks</span>
+        </div>
+        {latencySamples.length > 1 ? (
+          <svg
+            viewBox="0 0 120 32"
+            role="img"
+            aria-label="Response time history chart"
+            className="mt-1 h-10 w-full overflow-visible"
+            preserveAspectRatio="none"
+          >
+            <polyline
+              points={latencyLine}
+              fill="none"
+              stroke="#818cf8"
+              strokeWidth="2"
+              vectorEffect="non-scaling-stroke"
+            />
+          </svg>
+        ) : (
+          <p className="mt-2 text-[11px] text-slate-500">
+            {latencySamples.length === 1 ? `${latencySamples[0].responseTime} ms recorded` : "Response history will appear after checks"}
+          </p>
+        )}
+        {history.length > 0 && (
+          <div className="mt-2 flex gap-1" aria-label="Recent check status history">
+            {history.slice(-16).map((check) => (
+              <span
+                key={check.id}
+                title={`${check.checkedAt}: ${check.status}${check.error ? ` — ${check.error}` : ""}`}
+                className={`h-1.5 min-w-1 flex-1 rounded-full ${check.status === "UP" ? "bg-emerald-400" : "bg-rose-400"}`}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+
       {/* Metrics Footer */}
-      <div className="mt-4 grid grid-cols-3 gap-2 border-t border-slate-800/80 pt-3.5 text-xs">
+      <div className="mt-4 grid grid-cols-4 gap-2 border-t border-slate-800/80 pt-3.5 text-xs">
         <div>
           <span className="block text-[11px] text-slate-500">HTTP Status</span>
           <span
@@ -107,6 +174,13 @@ export default function EndpointCard({
             {endpoint.statusCode !== null && endpoint.statusCode !== undefined
               ? endpoint.statusCode
               : "N/A"}
+          </span>
+        </div>
+
+        <div>
+          <span className="block text-[11px] text-slate-500">24h Uptime</span>
+          <span className={`mt-0.5 inline-block font-mono font-semibold ${endpoint.uptime >= 99 ? "text-emerald-400" : endpoint.uptime > 0 ? "text-amber-300" : "text-slate-400"}`}>
+            {Array.isArray(endpoint.history) && endpoint.history.length > 0 ? `${endpoint.uptime.toFixed(1)}%` : "—"}
           </span>
         </div>
 

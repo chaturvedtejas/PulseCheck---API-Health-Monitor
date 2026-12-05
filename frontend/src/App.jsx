@@ -11,11 +11,14 @@ import {
   Server,
   Trash2,
   X,
+  LogOut,
 } from "lucide-react";
 import Sidebar from "./components/Sidebar";
 import StatsCards from "./components/StatsCards";
 import EndpointCard from "./components/EndpointCard";
 import AddEndpointModal from "./components/AddEndpointModal";
+import EditEndpointModal from "./components/EditEndpointModal";
+import AuthPanel from "./components/AuthPanel";
 import {
   checkBackendHealth,
   fetchEndpoints,
@@ -23,6 +26,10 @@ import {
   checkEndpoint,
   checkAllEndpoints,
   deleteEndpoint,
+  updateEndpoint,
+  fetchCurrentUser,
+  getAuthToken,
+  setAuthToken,
 } from "./services/api";
 
 export default function App() {
@@ -30,6 +37,8 @@ export default function App() {
   const [endpoints, setEndpoints] = useState([]);
   const [loading, setLoading] = useState(true);
   const [backendOnline, setBackendOnline] = useState(null);
+  const [token, setToken] = useState(() => getAuthToken());
+  const [user, setUser] = useState(null);
   const [errorBanner, setErrorBanner] = useState("");
   const [toast, setToast] = useState(null);
 
@@ -37,6 +46,7 @@ export default function App() {
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [refreshingIds, setRefreshingIds] = useState({});
   const [deleteTarget, setDeleteTarget] = useState(null);
+  const [editTarget, setEditTarget] = useState(null);
   const [deleting, setDeleting] = useState(false);
 
   const showToast = useCallback((type, message) => {
@@ -50,31 +60,43 @@ export default function App() {
   }, [toast]);
 
   const loadDashboard = useCallback(async () => {
+    if (!token) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setErrorBanner("");
     try {
       await checkBackendHealth();
       setBackendOnline(true);
-      const data = await fetchEndpoints();
+      const [profile, data] = await Promise.all([fetchCurrentUser(), fetchEndpoints()]);
+      setUser(profile.user);
       setEndpoints(Array.isArray(data) ? data : []);
     } catch (err) {
+      if (err.status === 401) {
+        setAuthToken(null);
+        setToken(null);
+        setUser(null);
+        setEndpoints([]);
+        return;
+      }
       setBackendOnline(false);
       setErrorBanner(
         err.message === "Failed to fetch"
-          ? "Cannot reach the Go backend at http://localhost:8080. Make sure the backend server is running."
+          ? `Cannot reach the Go backend at ${import.meta.env.VITE_API_BASE_URL || "http://localhost:8080"}. Make sure the backend server is running.`
           : err.message
       );
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [token]);
 
   useEffect(() => {
     loadDashboard();
   }, [loadDashboard]);
 
-  const handleAddEndpoint = async ({ name, url }) => {
-    const created = await createEndpoint({ name, url });
+  const handleAddEndpoint = async (configuration) => {
+    const created = await createEndpoint(configuration);
     setEndpoints((prev) => [...prev, created]);
     setBackendOnline(true);
     setErrorBanner("");
@@ -119,6 +141,12 @@ export default function App() {
     } finally {
       setRefreshingAll(false);
     }
+  };
+
+  const handleUpdateEndpoint = async (id, configuration) => {
+    const updated = await updateEndpoint(id, configuration);
+    setEndpoints((previous) => previous.map((endpoint) => endpoint.id === id ? updated : endpoint));
+    showToast("success", `Updated settings for "${updated.name}".`);
   };
 
   const handleConfirmDelete = async () => {
@@ -178,6 +206,7 @@ export default function App() {
             endpoint={ep}
             isRefreshing={Boolean(refreshingIds[ep.id]) || refreshingAll}
             onRefresh={handleRefreshOne}
+            onEditRequest={setEditTarget}
             onDeleteRequest={setDeleteTarget}
           />
         ))}
@@ -191,11 +220,11 @@ export default function App() {
         <div>
           <h2 className="text-lg font-semibold text-white">Monitor Settings</h2>
           <p className="mt-0.5 text-xs text-slate-400">
-            Visual configuration overview (read-only preview)
+          Per-endpoint monitoring and delivery configuration
           </p>
         </div>
         <span className="rounded-full bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-300">
-          Read-only
+          Protected
         </span>
       </div>
 
@@ -205,8 +234,8 @@ export default function App() {
             <Clock className="h-4 w-4 text-indigo-400" />
             Request Timeout
           </div>
-          <p className="mt-2 text-base font-semibold text-white">5 Seconds</p>
-          <p className="mt-1 text-xs text-slate-500">Enforced per HTTP GET check</p>
+          <p className="mt-2 text-base font-semibold text-white">1–60 Seconds</p>
+          <p className="mt-1 text-xs text-slate-500">Configurable per endpoint, with bounded retries</p>
         </div>
 
         <div className="rounded-lg border border-slate-800 bg-[#0f1420] p-4">
@@ -215,7 +244,7 @@ export default function App() {
             SSRF Protection
           </div>
           <p className="mt-2 text-base font-semibold text-emerald-400">Enabled</p>
-          <p className="mt-1 text-xs text-slate-500">Blocks localhost & private IPs</p>
+          <p className="mt-1 text-xs text-slate-500">Validates DNS, redirects and connected IPs</p>
         </div>
 
         <div className="rounded-lg border border-slate-800 bg-[#0f1420] p-4">
@@ -224,13 +253,25 @@ export default function App() {
             Backend Endpoint
           </div>
           <p className="mt-2 truncate font-mono text-sm font-semibold text-white">
-            http://localhost:8080
+            {import.meta.env.VITE_API_BASE_URL || "http://localhost:8080"}
           </p>
-          <p className="mt-1 text-xs text-slate-500">In-memory thread-safe store</p>
+          <p className="mt-1 text-xs text-slate-500">SQLite persistence · automatic monitoring</p>
         </div>
       </div>
     </div>
   );
+
+  if (!token) {
+    return (
+      <AuthPanel
+        onAuthenticated={(authenticatedUser) => {
+          setUser(authenticatedUser);
+          setToken(getAuthToken());
+          setBackendOnline(true);
+        }}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#0b0f17] text-slate-100 lg:flex">
@@ -258,8 +299,25 @@ export default function App() {
               </p>
             </div>
 
-            {activeTab !== "settings" && (
-              <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+                <span className="hidden max-w-48 truncate text-xs text-slate-400 sm:inline" title={user?.email}>
+                  {user?.email}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthToken(null);
+                    setToken(null);
+                    setEndpoints([]);
+                  }}
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-700/80 bg-[#151b28] px-3 py-2 text-sm font-medium text-slate-300 transition-colors hover:border-slate-600 hover:bg-slate-800"
+                  title="Sign out"
+                >
+                  <LogOut className="h-4 w-4" />
+                  <span className="hidden sm:inline">Sign out</span>
+                </button>
+                {activeTab !== "settings" && (
+                  <>
                 <button
                   type="button"
                   onClick={handleRefreshAll}
@@ -280,8 +338,9 @@ export default function App() {
                   <Plus className="h-4 w-4" />
                   Add Endpoint
                 </button>
-              </div>
-            )}
+                  </>
+                )}
+            </div>
           </div>
 
           {/* Backend / Error Alert */}
@@ -328,6 +387,11 @@ export default function App() {
         onClose={() => setIsAddModalOpen(false)}
         onAdd={handleAddEndpoint}
         existingUrls={endpoints.map((ep) => ep.url)}
+      />
+      <EditEndpointModal
+        endpoint={editTarget}
+        onClose={() => setEditTarget(null)}
+        onSave={handleUpdateEndpoint}
       />
 
       {/* Delete Confirmation Modal */}

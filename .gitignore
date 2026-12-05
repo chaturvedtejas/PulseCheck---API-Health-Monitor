@@ -3,6 +3,9 @@ backend/*.exe
 backend/pulsecheck
 *.test
 *.out
+*.db
+*.db-shm
+*.db-wal
 
 # Node / Frontend
 frontend/node_modules/

@@ -1,98 +1,150 @@
-# PulseCheck — API Health Monitor
+# PulseCheck - API Health Monitor
 
-A lightweight, real-time API health monitoring dashboard built with **Go (Gin)** and **React (Vite + Tailwind CSS)**. Register public HTTP/HTTPS endpoints, run live health checks with SSRF protection, measure response latency in milliseconds, and monitor availability from a clean dark-themed dashboard.
+PulseCheck is a self-hosted API availability monitor built with **Go, Gin, React, and SQLite**. Each account has an isolated endpoint collection, automatic HTTP checks, historical measurements, uptime summaries, and optional transition alerts.
 
-## Technology Stack
+## Screenshots
 
-**Backend**
-- Go (standard `net/http`, `sync.RWMutex`, `context`)
-- Gin Web Framework (`github.com/gin-gonic/gin`, `github.com/gin-contrib/cors`)
-- Thread-safe in-memory storage
+![PulseCheck sign-in and registration](docs/screenshots/auth.png)
 
-**Frontend**
-- React 19 (JavaScript)
-- Vite
-- Tailwind CSS
-- Lucide React icons
-- Browser Fetch API (`http://localhost:8080`)
+![PulseCheck monitoring dashboard](docs/screenshots/dashboard.png)
 
 ## Features
 
-- **Real HTTP Health Checks**: Executes live HTTP `GET` requests with a 5-second timeout (`UP` for status `200–399`; `DOWN` for `400+`, timeouts, or connection errors).
-- **Dashboard Metrics**: Tracks total monitored APIs, UP count, DOWN count, and average response time in milliseconds.
-- **Endpoint Management**: Add endpoints with client and server validation, prevent duplicate URLs, manually refresh single endpoints, refresh all endpoints concurrently, and delete endpoints with confirmation.
-- **SSRF Protection**: Rejects malformed URLs, non-HTTP/HTTPS schemes, `localhost`, internal hostnames, and private/reserved IP ranges at validation, dial, and redirect stages.
-- **Responsive Dark UI**: Sidebar navigation (`Overview`, `All Endpoints`, `Settings` preview), toast notifications, loading indicators, empty states, and mobile drawer support.
+- Account registration and login with bcrypt password hashes and 24-hour HMAC-SHA256 JWTs.
+- Protected endpoint APIs; endpoint records and check history are scoped to the authenticated user.
+- Persistent SQLite storage for users, endpoint settings, and health-check history.
+- Automatic checks at each endpoint's configured interval, plus manual single/all checks.
+- Configurable request timeout (1-60 seconds), bounded retry count (0-5), and per-check response-time measurement.
+- Recent status history, response-time trend chart, and rolling 24-hour observed uptime in the dashboard.
+- Optional webhook and email notifications on DOWN/recovery transitions. Webhooks use the same SSRF defenses as monitored targets; email requires an SMTP server with STARTTLS.
+- SSRF controls reject non-HTTP(S), credentials in URLs, localhost, private/reserved IPs, unsafe DNS results, and redirects to unsafe targets. The dialer rechecks the resolved IP to mitigate DNS rebinding.
+- Per-client fixed-window rate limits: 10 authentication requests/minute and 120 protected API requests/minute.
+- Responsive React dashboard, per-endpoint configuration, clear status/error messages, and confirmation before endpoint deletion.
 
-## Folder Structure
+## Architecture
 
 ```text
-pulsecheck/
-├── backend/
-│   ├── handlers/
-│   │   └── endpoint_handler.go
-│   ├── models/
-│   │   └── endpoint.go
-│   ├── services/
-│   │   └── health_checker.go
-│   ├── storage/
-│   │   └── memory.go
-│   ├── go.mod
-│   └── main.go
-├── frontend/
-│   ├── src/
-│   │   ├── components/
-│   │   │   ├── AddEndpointModal.jsx
-│   │   │   ├── EndpointCard.jsx
-│   │   │   ├── Sidebar.jsx
-│   │   │   └── StatsCards.jsx
-│   │   ├── services/
-│   │   │   └── api.js
-│   │   ├── App.jsx
-│   │   ├── index.css
-│   │   └── main.jsx
-│   ├── index.html
-│   ├── package.json
-│   └── vite.config.js
-├── .gitignore
-└── README.md
+React + Vite dashboard
+        | JSON API + Bearer JWT
+        v
+Go / Gin API
+  |-- authentication, authorization, rate limiting, CORS
+  |-- SQLite account/endpoint/check-history store
+  |-- SSRF-safe HTTP checker, bounded retries and scheduler
+  `-- optional webhook / STARTTLS email alert sender
 ```
 
-## Installation & Startup
+The backend creates the SQLite schema on startup. Endpoint URLs and alert webhook URLs are validated before use; each actual outbound dial independently rejects unsafe IPs, including after DNS resolution and redirects. Account passwords are stored as bcrypt hashes. JWT signing keys are never stored in the repository.
 
-### Prerequisites
-- **Go** 1.21+
-- **Node.js** 18+ and **npm**
+## Requirements
 
-### 1. Start the Backend (Port 8080)
+- Go 1.21 or newer
+- Node.js 20 or newer and npm
 
-```bash
-cd backend
-go mod tidy
+## Local setup
+
+### 1. Start the backend
+
+PowerShell:
+
+```powershell
+Set-Location backend
+$env:JWT_SECRET = (node -e "process.stdout.write(require('crypto').randomBytes(32).toString('base64url'))")
+$env:DB_PATH = "pulsecheck.db"
 go run .
 ```
 
-The backend API will be available at `http://localhost:8080`.
+The API listens at `http://localhost:8080`. Keep the generated `JWT_SECRET` stable across restarts so active sessions remain valid. For production, provide a securely generated secret through your deployment's secret manager instead of generating it on each start.
 
-### 2. Start the Frontend (Port 5173)
+### 2. Start the frontend
 
-In a separate terminal:
+In another terminal:
 
-```bash
-cd frontend
-npm install
+```powershell
+Set-Location frontend
+npm ci
 npm run dev
 ```
 
-Open the local application at `http://localhost:5173`.
+Open `http://localhost:5173`, create an account, and add an endpoint. Only public HTTP/HTTPS destinations are accepted. Set `VITE_API_BASE_URL` before building if the API is hosted somewhere other than `http://localhost:8080`.
 
-## API Route Documentation
+### Production notes
 
-| Method | Route | Description |
-| :--- | :--- | :--- |
-| `GET` | `/api/health` | Returns backend service health status. |
-| `GET` | `/api/endpoints` | Lists all registered endpoints and their latest check data. |
-| `POST` | `/api/endpoints` | Registers a new endpoint (`{ "name": "...", "url": "..." }`), validates against SSRF/duplicates, and runs an initial check. |
-| `POST` | `/api/endpoints/:id/check` | Runs a fresh HTTP health check for the specified endpoint ID. |
-| `POST` | `/api/endpoints/check-all` | Concurrently checks all registered endpoints and returns the updated list. |
-| `DELETE` | `/api/endpoints/:id` | Removes an endpoint from memory. |
+- Set `JWT_SECRET` to at least 32 random bytes and keep it private and stable.
+- Use a persistent volume for `DB_PATH`; protect and back up the SQLite file.
+- Set `FRONTEND_ORIGINS` to the exact comma-separated frontend origins. The localhost origins are development defaults.
+- Terminate HTTPS at a trusted reverse proxy and restrict network access to the API/database host.
+- For email alerts, configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, and optionally `SMTP_USERNAME`/`SMTP_PASSWORD`. PulseCheck requires STARTTLS and does not send SMTP credentials over a clear-text connection.
+- Authentication tokens are held in browser `sessionStorage` and cleared on sign-out.
+
+## Environment variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `JWT_SECRET` | Required | HMAC-SHA256 key; must be at least 32 bytes. |
+| `PORT` | `8080` | HTTP listen port. |
+| `DB_PATH` | `pulsecheck.db` | SQLite database path. |
+| `FRONTEND_ORIGINS` | Localhost Vite/React origins | Comma-separated CORS allowlist, e.g. `https://monitor.example.com`. |
+| `GIN_MODE` | `release` | Gin mode (`release`, `debug`, or `test`). |
+| `SMTP_HOST` | Unset | SMTP server hostname; required for email delivery. |
+| `SMTP_PORT` | `587` | SMTP server port. |
+| `SMTP_FROM` | Unset | Sender email address; required for email delivery. |
+| `SMTP_USERNAME` | Unset | Optional SMTP username. |
+| `SMTP_PASSWORD` | Unset | Optional SMTP password; keep it in a secret manager. |
+| `VITE_API_BASE_URL` | `http://localhost:8080` | Frontend API origin, embedded at frontend build time. |
+
+Intervals, request timeouts, retry counts, webhook URLs, and destination email addresses are set per endpoint in the dashboard. Intervals are limited to 15 seconds through 24 hours; checks have a 1-60 second timeout and up to five retries.
+
+## HTTP API
+
+All routes are prefixed with `/api`. JSON errors use `{"error":"..."}`. Except for health, registration, and login, routes require `Authorization: Bearer <JWT>`.
+
+| Method | Route | Auth | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/health` | No | Liveness response. |
+| `POST` | `/api/auth/register` | No | Create account: `{"email":"...","password":"..."}`. Password length is 10-72 characters. |
+| `POST` | `/api/auth/login` | No | Authenticate; returns `{ "token": "...", "user": {...} }`. |
+| `GET` | `/api/auth/me` | Yes | Return current account. |
+| `GET` | `/api/endpoints` | Yes | List only the caller's endpoints, recent history and 24-hour observed uptime. |
+| `POST` | `/api/endpoints` | Yes | Register and immediately check an endpoint. |
+| `PUT` | `/api/endpoints/:id` | Yes | Update name, interval, timeout, retries and alert destinations. |
+| `POST` | `/api/endpoints/:id/check` | Yes | Run and persist an immediate check. |
+| `POST` | `/api/endpoints/check-all` | Yes | Run concurrent checks for the caller's endpoints. |
+| `GET` | `/api/endpoints/:id/history?limit=50` | Yes | Get up to 100 newest check records; ownership is enforced. |
+| `DELETE` | `/api/endpoints/:id` | Yes | Delete an endpoint and its check history. |
+
+Endpoint registration fields:
+
+```json
+{
+  "name": "Public service",
+  "url": "https://api.example.com/health",
+  "intervalSeconds": 60,
+  "timeoutSeconds": 5,
+  "retries": 1,
+  "alertWebhook": "",
+  "alertEmail": ""
+}
+```
+
+`intervalSeconds`, `timeoutSeconds`, and `retries` are optional; defaults are 60, 5, and 0. Webhook payloads contain the transition event (`DOWN` or `RECOVERED`), endpoint name, status code, response time, check timestamp, and failure reason. They intentionally omit the full URL to avoid disclosing query-string credentials.
+
+## Tests and build
+
+From the repository root:
+
+```powershell
+Set-Location backend
+go test ./...
+go build ./...
+
+Set-Location ..\frontend
+npm ci
+npm run build
+```
+
+The Go suite covers JWT validation, password hashing and auth routes, owner isolation, SSRF rejection and redirect handling, retries/timeouts, persistent history, concurrent writes, and scheduler behavior. GitHub Actions runs the Go tests/build and frontend production build on pushes and pull requests.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

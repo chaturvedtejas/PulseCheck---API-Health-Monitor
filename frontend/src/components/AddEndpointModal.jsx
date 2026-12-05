@@ -24,6 +24,11 @@ export default function AddEndpointModal({
 }) {
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
+  const [intervalSeconds, setIntervalSeconds] = useState(60);
+  const [timeoutSeconds, setTimeoutSeconds] = useState(5);
+  const [retries, setRetries] = useState(1);
+  const [alertWebhook, setAlertWebhook] = useState("");
+  const [alertEmail, setAlertEmail] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -31,6 +36,11 @@ export default function AddEndpointModal({
     if (isOpen) {
       setName("");
       setUrl("");
+      setIntervalSeconds(60);
+      setTimeoutSeconds(5);
+      setRetries(1);
+      setAlertWebhook("");
+      setAlertEmail("");
       setError("");
       setSubmitting(false);
     }
@@ -85,7 +95,15 @@ export default function AddEndpointModal({
     setError("");
     setSubmitting(true);
     try {
-      await onAdd({ name: name.trim(), url: url.trim() });
+      await onAdd({
+        name: name.trim(),
+        url: url.trim(),
+        intervalSeconds: Number(intervalSeconds),
+        timeoutSeconds: Number(timeoutSeconds),
+        retries: Number(retries),
+        alertWebhook: alertWebhook.trim(),
+        alertEmail: alertEmail.trim(),
+      });
       onClose();
     } catch (err) {
       setError(err.message || "Failed to add endpoint.");
@@ -167,6 +185,38 @@ export default function AddEndpointModal({
               Must be a reachable public http:// or https:// URL. Private and localhost targets are blocked.
             </p>
           </div>
+
+          <details className="group rounded-lg border border-slate-800 bg-[#0f1420] px-3.5 py-3">
+            <summary className="cursor-pointer text-xs font-medium text-slate-300 marker:text-indigo-400">
+              Monitoring and alert settings
+            </summary>
+            <div className="mt-4 space-y-3.5">
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label htmlFor="monitor-interval" className="text-[11px] text-slate-400">Interval (sec)</label>
+                  <input id="monitor-interval" type="number" min="15" max="86400" value={intervalSeconds} onChange={(event) => setIntervalSeconds(event.target.value)} className="mt-1 w-full rounded-md border border-slate-700 bg-[#0b0f17] px-2.5 py-2 text-sm text-white outline-none focus:border-indigo-500" />
+                </div>
+                <div>
+                  <label htmlFor="request-timeout" className="text-[11px] text-slate-400">Timeout (sec)</label>
+                  <input id="request-timeout" type="number" min="1" max="60" value={timeoutSeconds} onChange={(event) => setTimeoutSeconds(event.target.value)} className="mt-1 w-full rounded-md border border-slate-700 bg-[#0b0f17] px-2.5 py-2 text-sm text-white outline-none focus:border-indigo-500" />
+                </div>
+                <div>
+                  <label htmlFor="retry-count" className="text-[11px] text-slate-400">Retries (0-5)</label>
+                  <input id="retry-count" type="number" min="0" max="5" value={retries} onChange={(event) => setRetries(event.target.value)} className="mt-1 w-full rounded-md border border-slate-700 bg-[#0b0f17] px-2.5 py-2 text-sm text-white outline-none focus:border-indigo-500" />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="alert-webhook" className="text-[11px] text-slate-400">Webhook URL</label>
+                <input id="alert-webhook" type="url" maxLength={2048} value={alertWebhook} onChange={(event) => setAlertWebhook(event.target.value)} placeholder="https://hooks.example.com/..." className="mt-1 w-full rounded-md border border-slate-700 bg-[#0b0f17] px-2.5 py-2 font-mono text-xs text-white outline-none focus:border-indigo-500" />
+                <p className="mt-1 text-[10px] text-slate-500">A JSON notification is sent on DOWN and recovery transitions.</p>
+              </div>
+              <div>
+                <label htmlFor="alert-email" className="text-[11px] text-slate-400">Email address</label>
+                <input id="alert-email" type="email" maxLength={254} value={alertEmail} onChange={(event) => setAlertEmail(event.target.value)} placeholder="ops@example.com" className="mt-1 w-full rounded-md border border-slate-700 bg-[#0b0f17] px-2.5 py-2 text-sm text-white outline-none focus:border-indigo-500" />
+                <p className="mt-1 text-[10px] text-slate-500">Email delivery requires the SMTP environment variables on the backend.</p>
+              </div>
+            </div>
+          </details>
 
           <div className="flex items-center justify-end gap-2.5 pt-2">
             <button
