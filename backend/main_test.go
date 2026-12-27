@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
@@ -281,6 +283,7 @@ func TestSchedulerChecksOnlyDueEndpoints(t *testing.T) {
 	}
 	handler := handlers.NewEndpointHandler(store, services.NewHealthChecker(), nil)
 	handler.CheckScheduled(context.Background())
+	handler.Wait()
 	first, err := store.GetEndpoint(session.User.ID, "scheduled")
 	if err != nil || first.LastChecked == nil {
 		t.Fatalf("scheduler did not record its first check: %+v, %v", first, err)
@@ -290,8 +293,88 @@ func TestSchedulerChecksOnlyDueEndpoints(t *testing.T) {
 		t.Fatalf("first scheduled history = %+v, %v", history, err)
 	}
 	handler.CheckScheduled(context.Background())
+	handler.Wait()
 	history, err = store.GetHistory(session.User.ID, "scheduled", 10)
 	if err != nil || len(history) != 1 {
 		t.Fatalf("scheduler repeated a check before interval: count=%d, err=%v", len(history), err)
+	}
+}
+
+func TestSlowAlertDoesNotBlockAndSurvivesClosedRequest(t *testing.T) {
+	router, store := testRouter(t)
+	session := registerTestUser(t, router, "alerts@example.com")
+	if err := store.AddEndpoint(models.Endpoint{
+		ID: "alerting", UserID: session.User.ID, Name: "Alerting", URL: "http://127.0.0.1/", TimeoutSeconds: 1, IntervalSeconds: 3600,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// It was up before; checking the blocked address now reports DOWN, which must send one alert.
+	if _, _, err := store.RecordCheck(session.User.ID, "alerting", models.CheckResult{Status: models.StatusUP, LastChecked: "2020-01-01T00:00:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	release, sent := make(chan struct{}), make(chan error, 2)
+	handler := handlers.NewEndpointHandler(store, services.NewHealthChecker(), func(ctx context.Context, ep models.Endpoint, result models.CheckResult) {
+		<-release
+		sent <- ctx.Err()
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/api/endpoints/alerting/check", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+session.Token)
+	recorder := httptest.NewRecorder()
+	buildRouter(store, testJWTSecret, handler).ServeHTTP(recorder, req) // returns although the alert still waits
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("check returned %d", recorder.Code)
+	}
+	cancel()
+	close(release)
+	handler.Wait()
+	if len(sent) != 1 {
+		t.Fatalf("%d alerts were sent, want 1", len(sent))
+	}
+	if err := <-sent; err != nil {
+		t.Fatalf("the alert was cancelled with the request: %v", err)
+	}
+}
+
+func TestSchedulerDoesNotWaitForSlowEndpoints(t *testing.T) {
+	router, store := testRouter(t)
+	session := registerTestUser(t, router, "slow@example.com")
+	for _, id := range []string{"slow", "fast"} {
+		if err := store.AddEndpoint(models.Endpoint{
+			ID: id, UserID: session.User.ID, Name: id, URL: "http://127.0.0.1/" + id, TimeoutSeconds: 5, IntervalSeconds: 15,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release := make(chan struct{})
+	var slowChecks atomic.Int32
+	checker := services.NewHealthCheckerWithValidator(func(ctx context.Context, target string) error {
+		if strings.HasSuffix(target, "slow") {
+			slowChecks.Add(1)
+			<-release
+		}
+		return services.ErrUnsafeTarget
+	})
+	handler := handlers.NewEndpointHandler(store, checker, nil)
+	handler.CheckScheduled(context.Background())
+	handler.CheckScheduled(context.Background()) // the slow one is still running and must not start twice
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		fast, err := store.GetEndpoint(session.User.ID, "fast")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fast.LastChecked != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the fast endpoint waited for the slow one")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(release)
+	handler.Wait()
+	if slowChecks.Load() != 1 {
+		t.Fatalf("the slow endpoint was checked %d times at once", slowChecks.Load())
 	}
 }

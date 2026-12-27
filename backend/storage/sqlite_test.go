@@ -2,8 +2,10 @@ package storage
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,7 +61,7 @@ func TestSQLiteOwnershipHistoryAndDuplicateScope(t *testing.T) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	code := 200
 	duration := int64(42)
-	updated, err := store.RecordCheck("user-a", endpointA.ID, models.CheckResult{
+	updated, _, err := store.RecordCheck("user-a", endpointA.ID, models.CheckResult{
 		Status: models.StatusUP, StatusCode: &code, ResponseTime: &duration, LastChecked: now,
 	})
 	if err != nil {
@@ -106,7 +108,7 @@ func TestSQLiteConcurrentHealthHistoryWrites(t *testing.T) {
 			if index%2 == 0 {
 				status = models.StatusDOWN
 			}
-			_, err := store.RecordCheck("user-a", ep.ID, models.CheckResult{
+			_, _, err := store.RecordCheck("user-a", ep.ID, models.CheckResult{
 				Status: status, LastChecked: time.Now().UTC().Format(time.RFC3339),
 			})
 			if err != nil {
@@ -151,7 +153,7 @@ func TestSQLiteDataPersistsAfterReopen(t *testing.T) {
 	if err := first.AddEndpoint(ep); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := first.RecordCheck("persisted-user", ep.ID, models.CheckResult{
+	if _, _, err := first.RecordCheck("persisted-user", ep.ID, models.CheckResult{
 		Status: models.StatusUP, LastChecked: time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
 		t.Fatal(err)
@@ -171,5 +173,90 @@ func TestSQLiteDataPersistsAfterReopen(t *testing.T) {
 	}
 	if persisted.Status != models.StatusUP || len(persisted.History) != 1 {
 		t.Fatalf("reopened database lost endpoint/check data: %+v", persisted)
+	}
+}
+
+func TestRecordCheckReportsOnlyRealChanges(t *testing.T) {
+	store := testStore(t)
+	createTestUser(t, store, "user-a", "a@example.com")
+	if err := store.AddEndpoint(models.Endpoint{ID: "a", UserID: "user-a", Name: "A", URL: "https://a.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	record := func(status string) bool {
+		t.Helper()
+		_, changed, err := store.RecordCheck("user-a", "a", models.CheckResult{Status: status, LastChecked: time.Now().UTC().Format(time.RFC3339)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return changed
+	}
+	if record(models.StatusUP) {
+		t.Fatal("the first check must not count as a recovery")
+	}
+	if !record(models.StatusDOWN) || record(models.StatusDOWN) || !record(models.StatusUP) {
+		t.Fatal("only a different status is a change")
+	}
+
+	// Many checks at the same moment: exactly one may report the change.
+	var changes atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, changed, err := store.RecordCheck("user-a", "a", models.CheckResult{Status: models.StatusDOWN, LastChecked: time.Now().UTC().Format(time.RFC3339)})
+			if err != nil {
+				t.Error(err)
+			}
+			if changed {
+				changes.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if changes.Load() != 1 {
+		t.Fatalf("%d checks reported the same change", changes.Load())
+	}
+}
+
+func TestPruneChecksKeepsRecentHistory(t *testing.T) {
+	store := testStore(t)
+	createTestUser(t, store, "user-a", "a@example.com")
+	if err := store.AddEndpoint(models.Endpoint{ID: "a", UserID: "user-a", Name: "A", URL: "https://a.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, age := range []time.Duration{40 * 24 * time.Hour, 31 * 24 * time.Hour, time.Hour} {
+		if _, _, err := store.RecordCheck("user-a", "a", models.CheckResult{
+			Status: models.StatusUP, LastChecked: time.Now().Add(-age).UTC().Format(time.RFC3339),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if removed, err := store.PruneChecks(time.Now().Add(-30 * 24 * time.Hour)); err != nil || removed != 2 {
+		t.Fatalf("removed %d, %v", removed, err)
+	}
+	if history, err := store.GetHistory("user-a", "a", 10); err != nil || len(history) != 1 {
+		t.Fatalf("history = %+v, %v", history, err)
+	}
+}
+
+func TestEndpointLimitPerUser(t *testing.T) {
+	store := testStore(t)
+	createTestUser(t, store, "user-b", "b@example.com")
+	createTestUser(t, store, "user-a", "a@example.com")
+	add := func(user string, i int) error {
+		id := fmt.Sprintf("%s-%d", user, i)
+		return store.AddEndpoint(models.Endpoint{ID: id, UserID: user, Name: id, URL: "https://example.com/" + id})
+	}
+	for i := 0; i < MaxEndpointsPerUser; i++ {
+		if err := add("user-a", i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := add("user-a", MaxEndpointsPerUser); !errors.Is(err, ErrTooManyEndpoints) {
+		t.Fatalf("error = %v, want ErrTooManyEndpoints", err)
+	}
+	if err := add("user-b", 0); err != nil {
+		t.Fatalf("another account must not be affected: %v", err)
 	}
 }

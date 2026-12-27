@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"database/sql"
 	"errors"
 	"net/http"
 	"net/mail"
@@ -74,6 +75,10 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	h.respondWithToken(c, user, http.StatusCreated)
 }
 
+// unknownUserHash is compared when the email is unknown, so the answer takes as long as for a real account
+// and does not reveal which emails are registered.
+var unknownUserHash, _ = bcrypt.GenerateFromPassword([]byte("no such account"), bcrypt.DefaultCost)
+
 func (h *AuthHandler) Login(c *gin.Context) {
 	var request credentialsRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
@@ -81,7 +86,15 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 	user, err := h.store.FindUserByEmail(request.Email)
-	if err != nil || bcrypt.CompareHashAndPassword(user.PasswordHash, []byte(request.Password)) != nil {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Could not sign in; try again later"})
+		return
+	}
+	hash := user.PasswordHash
+	if err != nil {
+		hash = unknownUserHash
+	}
+	if bcrypt.CompareHashAndPassword(hash, []byte(request.Password)) != nil || err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid email or password"})
 		return
 	}

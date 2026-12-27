@@ -59,6 +59,13 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [toast]);
 
+  const signOut = useCallback(() => {
+    setAuthToken(null);
+    setToken(null);
+    setUser(null);
+    setEndpoints([]);
+  }, []);
+
   const loadDashboard = useCallback(async () => {
     if (!token) {
       setLoading(false);
@@ -74,10 +81,7 @@ export default function App() {
       setEndpoints(Array.isArray(data) ? data : []);
     } catch (err) {
       if (err.status === 401) {
-        setAuthToken(null);
-        setToken(null);
-        setUser(null);
-        setEndpoints([]);
+        signOut();
         return;
       }
       setBackendOnline(false);
@@ -89,11 +93,29 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [token]);
+  }, [token, signOut]);
 
   useEffect(() => {
     loadDashboard();
   }, [loadDashboard]);
+
+  // The server checks endpoints on its own schedule; fetch the new results quietly while the page is visible.
+  useEffect(() => {
+    if (!token) return undefined;
+    const timer = setInterval(async () => {
+      if (document.hidden) return;
+      try {
+        const data = await fetchEndpoints();
+        if (Array.isArray(data)) setEndpoints(data);
+        setBackendOnline(true);
+        setErrorBanner("");
+      } catch (err) {
+        if (err.status === 401) signOut();
+        else if (!err.status) setBackendOnline(false);
+      }
+    }, 10000);
+    return () => clearInterval(timer);
+  }, [token, signOut]);
 
   const handleAddEndpoint = async (configuration) => {
     const created = await createEndpoint(configuration);
@@ -305,11 +327,7 @@ export default function App() {
                 </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    setAuthToken(null);
-                    setToken(null);
-                    setEndpoints([]);
-                  }}
+                  onClick={signOut}
                   className="inline-flex items-center gap-2 rounded-lg border border-slate-700/80 bg-[#151b28] px-3 py-2 text-sm font-medium text-slate-300 transition-colors hover:border-slate-600 hover:bg-slate-800"
                   title="Sign out"
                 >

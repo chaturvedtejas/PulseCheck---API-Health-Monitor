@@ -107,6 +107,14 @@ func NewHealthChecker() *HealthChecker {
 	return &HealthChecker{client: client, validateTarget: ValidateTargetURL}
 }
 
+// NewHealthCheckerWithValidator replaces the address check that runs before a request; used by tests.
+// The connection itself still refuses private addresses.
+func NewHealthCheckerWithValidator(validate func(context.Context, string) error) *HealthChecker {
+	checker := NewHealthChecker()
+	checker.validateTarget = validate
+	return checker
+}
+
 // isUnsafeIP returns true for loopback, private, link-local, multicast, unspecified, or reserved IPs.
 func isUnsafeIP(ip net.IP) bool {
 	if ip == nil {

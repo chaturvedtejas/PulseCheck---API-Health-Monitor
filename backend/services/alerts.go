@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"mime"
 	"net"
 	"net/mail"
 	"net/smtp"
@@ -123,8 +124,8 @@ func (a *AlertManager) sendEmail(recipient, endpoint, event string, result model
 		responseTime = strconv.FormatInt(*result.ResponseTime, 10)
 	}
 	message := fmt.Sprintf(
-		"From: %s\r\nTo: %s\r\nSubject: PulseCheck %s: %s\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nEndpoint %q is %s.\r\nChecked at: %s\r\nHTTP status: %v\r\nResponse time: %v ms\r\nReason: %s\r\n",
-		from.Address, recipient, event, name, name, result.Status, result.LastChecked,
+		"From: %s\r\nTo: %s\r\nSubject: %s\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nEndpoint %q is %s.\r\nChecked at: %s\r\nHTTP status: %v\r\nResponse time: %v ms\r\nReason: %s\r\n",
+		from.Address, recipient, mime.QEncoding.Encode("utf-8", fmt.Sprintf("PulseCheck %s: %s", event, name)), name, result.Status, result.LastChecked,
 		statusCode, responseTime, strings.ReplaceAll(result.Error, "\r", " "),
 	)
 	if err := client.Mail(from.Address); err != nil {

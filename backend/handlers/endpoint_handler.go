@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 
@@ -25,10 +26,18 @@ type EndpointHandler struct {
 	store   *storage.SQLiteStore
 	checker *services.HealthChecker
 	notify  func(context.Context, models.Endpoint, models.CheckResult)
+
+	mu       sync.Mutex
+	inFlight map[string]bool // endpoints the scheduler is checking right now
+	slots    chan struct{}   // limits scheduled checks that run at the same time
+	running  sync.WaitGroup  // scheduled checks and alerts in progress
 }
 
 func NewEndpointHandler(store *storage.SQLiteStore, checker *services.HealthChecker, notify func(context.Context, models.Endpoint, models.CheckResult)) *EndpointHandler {
-	return &EndpointHandler{store: store, checker: checker, notify: notify}
+	return &EndpointHandler{
+		store: store, checker: checker, notify: notify,
+		inFlight: make(map[string]bool), slots: make(chan struct{}, 20),
+	}
 }
 
 func (h *EndpointHandler) HealthCheck(c *gin.Context) {
@@ -51,7 +60,7 @@ func (h *EndpointHandler) CreateEndpoint(c *gin.Context) {
 		return
 	}
 	name, targetURL := strings.TrimSpace(request.Name), strings.TrimSpace(request.URL)
-	if len(name) == 0 || len(name) > 100 || strings.ContainsAny(name, "\r\n\x00") {
+	if name == "" || utf8.RuneCountInString(name) > 100 || strings.ContainsAny(name, "\r\n\x00") {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "API name must be 1 to 100 characters without line breaks"})
 		return
 	}
@@ -83,6 +92,10 @@ func (h *EndpointHandler) CreateEndpoint(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 			return
 		}
+		if errors.Is(err, storage.ErrTooManyEndpoints) {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save endpoint"})
 		return
 	}
@@ -101,7 +114,7 @@ func (h *EndpointHandler) UpdateEndpoint(c *gin.Context) {
 		return
 	}
 	name := strings.TrimSpace(request.Name)
-	if name == "" || len(name) > 100 || strings.ContainsAny(name, "\r\n\x00") {
+	if name == "" || utf8.RuneCountInString(name) > 100 || strings.ContainsAny(name, "\r\n\x00") {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "API name must be 1 to 100 characters without line breaks"})
 		return
 	}
@@ -222,47 +235,78 @@ func (h *EndpointHandler) checkEndpoint(ctx context.Context, ep models.Endpoint)
 	if err := ctx.Err(); err != nil {
 		return models.Endpoint{}, err
 	}
-	updated, err := h.store.RecordCheck(ep.UserID, ep.ID, result)
+	updated, changed, err := h.store.RecordCheck(ep.UserID, ep.ID, result)
 	if err != nil {
 		return models.Endpoint{}, err
 	}
-	if ep.LastChecked != nil && ep.Status != result.Status && h.notify != nil {
-		h.notify(ctx, ep, result)
+	if changed && h.notify != nil {
+		// In the background and without the request's cancel signal: closing the browser must not lose an alert,
+		// and a slow mail server must not hold up the answer.
+		h.running.Add(1)
+		go func() {
+			defer h.running.Done()
+			alertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			h.notify(alertCtx, updated, result)
+		}()
 	}
 	return updated, nil
 }
 
-// CheckScheduled runs checks whose configured cadence has elapsed.
+// CheckScheduled starts the checks that are due and returns at once, so one slow endpoint never delays the others.
 func (h *EndpointHandler) CheckScheduled(ctx context.Context) {
 	endpoints, err := h.store.ListScheduledEndpoints()
 	if err != nil {
 		log.Printf("PulseCheck scheduler could not list endpoints: %v", err)
 		return
 	}
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 10)
 	for _, endpoint := range endpoints {
-		if endpoint.LastChecked != nil {
-			lastChecked, parseErr := time.Parse(time.RFC3339Nano, *endpoint.LastChecked)
-			if parseErr == nil && time.Since(lastChecked) < time.Duration(endpoint.IntervalSeconds)*time.Second {
-				continue
-			}
+		if !isDue(endpoint, time.Now()) || !h.claim(endpoint.ID) {
+			continue
 		}
-		wg.Add(1)
+		h.running.Add(1)
 		go func(ep models.Endpoint) {
-			defer wg.Done()
+			defer h.running.Done()
+			defer h.release(ep.ID)
 			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
+			case h.slots <- struct{}{}:
+				defer func() { <-h.slots }()
 			case <-ctx.Done():
 				return
 			}
-			if _, err := h.checkEndpoint(ctx, ep); err != nil && !errors.Is(err, storage.ErrNotFound) {
+			_, err := h.checkEndpoint(ctx, ep)
+			if err != nil && ctx.Err() == nil && !errors.Is(err, storage.ErrNotFound) {
 				log.Printf("PulseCheck scheduled check failed for endpoint %s: %v", ep.ID, err)
 			}
 		}(endpoint)
 	}
-	wg.Wait()
+}
+
+// Wait blocks until running scheduled checks and alerts have finished.
+func (h *EndpointHandler) Wait() { h.running.Wait() }
+
+func isDue(ep models.Endpoint, now time.Time) bool {
+	if ep.LastChecked == nil {
+		return true
+	}
+	last, err := time.Parse(time.RFC3339Nano, *ep.LastChecked)
+	return err != nil || now.Sub(last) >= time.Duration(ep.IntervalSeconds)*time.Second
+}
+
+func (h *EndpointHandler) claim(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.inFlight[id] {
+		return false
+	}
+	h.inFlight[id] = true
+	return true
+}
+
+func (h *EndpointHandler) release(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.inFlight, id)
 }
 
 func validateEndpointConfiguration(interval, timeout, retries int, webhook, email string, ctx context.Context) (models.CreateEndpointRequest, error) {

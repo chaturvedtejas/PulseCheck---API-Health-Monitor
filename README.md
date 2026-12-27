@@ -13,7 +13,9 @@ PulseCheck is a self-hosted API availability monitor built with **Go, Gin, React
 - Account registration and login with bcrypt password hashes and 24-hour HMAC-SHA256 JWTs.
 - Protected endpoint APIs; endpoint records and check history are scoped to the authenticated user.
 - Persistent SQLite storage for users, endpoint settings, and health-check history.
-- Automatic checks at each endpoint's configured interval, plus manual single/all checks.
+- Automatic checks at each endpoint's configured interval, plus manual single/all checks. A slow endpoint never delays the others.
+- The dashboard refreshes itself every 10 seconds while it is visible.
+- History is kept for 30 days. An account can monitor up to 100 endpoints.
 - Configurable request timeout (1-60 seconds), bounded retry count (0-5), and per-check response-time measurement.
 - Recent status history, response-time trend chart, and rolling 24-hour observed uptime in the dashboard.
 - Optional webhook and email notifications on DOWN/recovery transitions. Webhooks use the same SSRF defenses as monitored targets; email requires an SMTP server with STARTTLS.
@@ -38,8 +40,8 @@ The backend creates the SQLite schema on startup. Endpoint URLs and alert webhoo
 
 ## Requirements
 
-- Go 1.21 or newer
-- Node.js 20 or newer and npm
+- Go 1.26 or newer
+- Node.js 22 or newer and npm
 
 ## Local setup
 
@@ -54,11 +56,19 @@ $env:DB_PATH = "pulsecheck.db"
 go run .
 ```
 
+macOS or Linux:
+
+```bash
+cd backend
+export JWT_SECRET="$(openssl rand -base64 32)"
+go run .
+```
+
 The API listens at `http://localhost:8080`. Keep the generated `JWT_SECRET` stable across restarts so active sessions remain valid. For production, provide a securely generated secret through your deployment's secret manager instead of generating it on each start.
 
 ### 2. Start the frontend
 
-In another terminal:
+In another terminal (use `cd frontend` on macOS or Linux):
 
 ```powershell
 Set-Location frontend
@@ -143,7 +153,7 @@ npm ci
 npm run build
 ```
 
-The Go suite covers JWT validation, password hashing and auth routes, owner isolation, SSRF rejection and redirect handling, retries/timeouts, persistent history, concurrent writes, and scheduler behavior. GitHub Actions runs the Go tests/build and frontend production build on pushes and pull requests.
+The Go suite covers JWT validation, password hashing and auth routes, owner isolation, SSRF rejection and redirect handling, retries/timeouts, persistent history, concurrent writes, history cleanup, the endpoint limit, and that slow endpoints or slow alerts block nothing. GitHub Actions runs the Go tests/build and frontend production build on pushes and pull requests.
 
 ## License
 

@@ -14,7 +14,12 @@ import (
 
 var (
 	ErrEmailExists = errors.New("an account with this email already exists")
+	// ErrTooManyEndpoints is returned when an account has reached MaxEndpointsPerUser.
+	ErrTooManyEndpoints = fmt.Errorf("an account can monitor at most %d endpoints", MaxEndpointsPerUser)
 )
+
+// MaxEndpointsPerUser keeps one account from using up all check capacity.
+const MaxEndpointsPerUser = 100
 
 // SQLiteStore persists accounts, endpoints, and individual health checks.
 type SQLiteStore struct {
@@ -122,18 +127,28 @@ func scanUser(row interface{ Scan(...any) error }) (models.User, error) {
 }
 
 func (s *SQLiteStore) AddEndpoint(ep models.Endpoint) error {
-	_, err := s.db.Exec(`
+	result, err := s.db.Exec(`
 		INSERT INTO endpoints (
 			id, user_id, name, url, normalized_url, status, interval_seconds,
 			timeout_seconds, retries, alert_webhook, alert_email
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE (SELECT COUNT(*) FROM endpoints WHERE user_id = ?) < ?`,
 		ep.ID, ep.UserID, ep.Name, ep.URL, normalizeURL(ep.URL), models.StatusDOWN,
 		ep.IntervalSeconds, ep.TimeoutSeconds, ep.Retries, ep.AlertWebhook, ep.AlertEmail,
+		ep.UserID, MaxEndpointsPerUser,
 	)
-	if err != nil && strings.Contains(strings.ToLower(err.Error()), "unique") {
-		return ErrDuplicateURL
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return ErrDuplicateURL
+		}
+		return err
 	}
-	return err
+	if count, err := result.RowsAffected(); err != nil {
+		return err
+	} else if count == 0 {
+		return ErrTooManyEndpoints
+	}
+	return nil
 }
 
 const endpointColumns = `id, user_id, name, url, status, status_code, response_time,
@@ -298,38 +313,52 @@ func (s *SQLiteStore) UpdateEndpoint(userID string, ep models.Endpoint) error {
 	return nil
 }
 
-func (s *SQLiteStore) RecordCheck(userID, id string, result models.CheckResult) (models.Endpoint, error) {
+// RecordCheck stores a result and reports whether it changed the endpoint's status.
+// The old status is read in the same transaction, so two checks at the same moment cannot both report a change.
+func (s *SQLiteStore) RecordCheck(userID, id string, result models.CheckResult) (models.Endpoint, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return models.Endpoint{}, err
+		return models.Endpoint{}, false, err
 	}
 	defer tx.Rollback()
-	update, err := tx.Exec(`
+	var previous string
+	var checkedBefore bool
+	err = tx.QueryRow("SELECT status, last_checked IS NOT NULL FROM endpoints WHERE user_id = ? AND id = ?", userID, id).
+		Scan(&previous, &checkedBefore)
+	if errors.Is(err, sql.ErrNoRows) {
+		return models.Endpoint{}, false, ErrNotFound
+	}
+	if err != nil {
+		return models.Endpoint{}, false, err
+	}
+	if _, err := tx.Exec(`
 		UPDATE endpoints SET status = ?, status_code = ?, response_time = ?,
 		last_checked = ?, error = ? WHERE user_id = ? AND id = ?`,
 		result.Status, result.StatusCode, result.ResponseTime, result.LastChecked, result.Error, userID, id,
-	)
-	if err != nil {
-		return models.Endpoint{}, err
-	}
-	count, err := update.RowsAffected()
-	if err != nil {
-		return models.Endpoint{}, err
-	}
-	if count == 0 {
-		return models.Endpoint{}, ErrNotFound
+	); err != nil {
+		return models.Endpoint{}, false, err
 	}
 	if _, err := tx.Exec(`
 		INSERT INTO checks (endpoint_id, status, status_code, response_time, checked_at, error)
 		VALUES (?, ?, ?, ?, ?, ?)`,
 		id, result.Status, result.StatusCode, result.ResponseTime, result.LastChecked, result.Error,
 	); err != nil {
-		return models.Endpoint{}, err
+		return models.Endpoint{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return models.Endpoint{}, err
+		return models.Endpoint{}, false, err
 	}
-	return s.GetEndpoint(userID, id)
+	updated, err := s.GetEndpoint(userID, id)
+	return updated, checkedBefore && previous != result.Status, err
+}
+
+// PruneChecks deletes history older than the given time and returns how many rows were removed.
+func (s *SQLiteStore) PruneChecks(before time.Time) (int64, error) {
+	result, err := s.db.Exec("DELETE FROM checks WHERE checked_at < ?", before.UTC().Format(time.RFC3339))
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 func (s *SQLiteStore) GetHistory(userID, id string, limit int) ([]models.CheckRecord, error) {

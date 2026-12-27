@@ -48,7 +48,7 @@ func main() {
 	schedulerDone := make(chan struct{})
 	go func() {
 		defer close(schedulerDone)
-		runScheduler(ctx, endpointHandler)
+		runScheduler(ctx, endpointHandler, store)
 	}()
 
 	port := os.Getenv("PORT")
@@ -131,16 +131,28 @@ func buildRouter(store *storage.SQLiteStore, secret []byte, endpointHandler *han
 	return router
 }
 
-func runScheduler(ctx context.Context, handler *handlers.EndpointHandler) {
+const historyRetention = 30 * 24 * time.Hour
+
+func runScheduler(ctx context.Context, handler *handlers.EndpointHandler, store *storage.SQLiteStore) {
+	prune := func() {
+		if _, err := store.PruneChecks(time.Now().Add(-historyRetention)); err != nil {
+			log.Printf("Could not delete old check history: %v", err)
+		}
+	}
+	prune()
+	defer handler.Wait() // let running checks and alerts finish before the database is closed
+	due, cleanup := time.NewTicker(5*time.Second), time.NewTicker(time.Hour)
+	defer due.Stop()
+	defer cleanup.Stop()
 	handler.CheckScheduled(ctx)
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-due.C:
 			handler.CheckScheduled(ctx)
+		case <-cleanup.C:
+			prune()
 		}
 	}
 }
